@@ -1,0 +1,224 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mongodb"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  ADMIN
+  HR_MANAGER
+  EMPLOYEE
+}
+
+enum EmploymentStatus {
+  ACTIVE
+  ON_LEAVE
+  INACTIVE
+}
+
+enum LeaveType {
+  ANNUAL
+  SICK
+  CASUAL
+  MATERNITY
+  PATERNITY
+  UNPAID
+}
+
+enum LeaveStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  CANCELLED
+}
+
+enum ConversationKind {
+  PRIVATE // employee <-> employee. Never exposed through the hierarchy.
+  DEPARTMENTAL // any conversation with at least one department participant
+}
+
+enum ParticipantType {
+  EMPLOYEE
+  DEPARTMENT
+}
+
+/// Employee doubles as the login account (one identity, no sync problems).
+model Employee {
+  id            String           @id @default(auto()) @map("_id") @db.ObjectId
+  fullName      String
+  email         String           @unique
+  passwordHash  String
+  phone         String?
+  position      String
+  role          Role             @default(EMPLOYEE)
+  status        EmploymentStatus @default(ACTIVE)
+  dateJoined    DateTime         @default(now())
+  profileImage  String?
+  deactivatedAt DateTime?
+  createdAt     DateTime         @default(now())
+  updatedAt     DateTime         @updatedAt
+
+  departmentId String?     @db.ObjectId
+  department   Department? @relation("DepartmentMembers", fields: [departmentId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  headOf       Department[] @relation("DepartmentHead")
+
+  attendance      Attendance[]
+  leaveRequests   LeaveRequest[]        @relation("LeaveRequester")
+  reviewedLeaves  LeaveRequest[]        @relation("LeaveReviewer")
+  participations  ConversationParticipant[]
+  sentMessages    Message[]
+  auditLogs       AuditLog[]
+
+  @@index([departmentId])
+  @@index([status])
+  @@index([fullName])
+}
+
+model Department {
+  id          String  @id @default(auto()) @map("_id") @db.ObjectId
+  name        String
+  description String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  /// Adjacency list (parent/children) for simple edits and navigation...
+  parentId String?      @db.ObjectId
+  parent   Department?  @relation("DepartmentTree", fields: [parentId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  children Department[] @relation("DepartmentTree")
+  /// ...plus a materialized ancestor path (root -> parent) for O(1) upward
+  /// resolution and single-query descendant lookups.
+  ancestorIds String[] @db.ObjectId
+
+  headId  String?   @db.ObjectId
+  head    Employee? @relation("DepartmentHead", fields: [headId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  members Employee[] @relation("DepartmentMembers")
+
+  participations ConversationParticipant[]
+  sentMessages   Message[]
+
+  @@index([parentId])
+  @@index([ancestorIds])
+  @@index([headId])
+}
+
+model Attendance {
+  id         String    @id @default(auto()) @map("_id") @db.ObjectId
+  employeeId String    @db.ObjectId
+  employee   Employee  @relation(fields: [employeeId], references: [id])
+  /// Local calendar day (YYYY-MM-DD) in APP_TIMEZONE. The unique index below
+  /// makes duplicate clock-ins impossible even under concurrent requests.
+  date       String
+  clockIn    DateTime
+  clockOut   DateTime?
+  createdAt  DateTime  @default(now())
+
+  @@unique([employeeId, date])
+  @@index([date])
+}
+
+model LeaveRequest {
+  id         String      @id @default(auto()) @map("_id") @db.ObjectId
+  type       LeaveType
+  startDate  DateTime
+  endDate    DateTime
+  reason     String
+  status     LeaveStatus @default(PENDING)
+  createdAt  DateTime    @default(now())
+  reviewedAt DateTime?
+  reviewNote String?
+
+  requesterId String   @db.ObjectId
+  requester   Employee @relation("LeaveRequester", fields: [requesterId], references: [id])
+  reviewerId  String?  @db.ObjectId
+  reviewer    Employee? @relation("LeaveReviewer", fields: [reviewerId], references: [id])
+
+  @@index([requesterId, status])
+  @@index([status, createdAt])
+  @@index([startDate, endDate])
+}
+
+model Conversation {
+  id            String           @id @default(auto()) @map("_id") @db.ObjectId
+  kind          ConversationKind
+  /// Deterministic identity of the participant set (e.g. "D:<id>|E:<id>").
+  /// Guarantees one thread per pair and makes find-or-create race-safe.
+  key           String           @unique
+  createdAt     DateTime         @default(now())
+  lastMessageAt DateTime         @default(now())
+
+  participants ConversationParticipant[]
+  messages     Message[]
+  attachments  Attachment[]
+
+  @@index([kind, lastMessageAt])
+}
+
+model ConversationParticipant {
+  id             String          @id @default(auto()) @map("_id") @db.ObjectId
+  conversationId String          @db.ObjectId
+  conversation   Conversation    @relation(fields: [conversationId], references: [id])
+  type           ParticipantType
+  employeeId     String?         @db.ObjectId
+  employee       Employee?       @relation(fields: [employeeId], references: [id])
+  departmentId   String?         @db.ObjectId
+  department     Department?     @relation(fields: [departmentId], references: [id])
+  joinedAt       DateTime        @default(now())
+
+  @@index([conversationId])
+  @@index([employeeId])
+  @@index([departmentId])
+}
+
+model Message {
+  id                 String      @id @default(auto()) @map("_id") @db.ObjectId
+  conversationId     String      @db.ObjectId
+  conversation       Conversation @relation(fields: [conversationId], references: [id])
+  /// The real person who wrote it (always set, even when speaking for a department).
+  senderId           String      @db.ObjectId
+  sender             Employee    @relation(fields: [senderId], references: [id])
+  /// Set when the message was sent on behalf of a department.
+  senderDepartmentId String?     @db.ObjectId
+  senderDepartment   Department? @relation(fields: [senderDepartmentId], references: [id])
+  content            String
+  createdAt          DateTime    @default(now())
+
+  attachments Attachment[]
+
+  @@index([conversationId, createdAt])
+}
+
+model Attachment {
+  id             String       @id @default(auto()) @map("_id") @db.ObjectId
+  messageId      String       @db.ObjectId
+  message        Message      @relation(fields: [messageId], references: [id])
+  /// Denormalised so access checks need no join through Message.
+  conversationId String       @db.ObjectId
+  conversation   Conversation @relation(fields: [conversationId], references: [id])
+  uploadedById   String       @db.ObjectId
+  fileName       String
+  mimeType       String
+  size           Int
+  /// Opaque random key into object storage. Never exposed to clients.
+  storageKey     String       @unique
+  createdAt      DateTime     @default(now())
+
+  @@index([messageId])
+  @@index([conversationId])
+}
+
+model AuditLog {
+  id         String    @id @default(auto()) @map("_id") @db.ObjectId
+  actorId    String?   @db.ObjectId
+  actor      Employee? @relation(fields: [actorId], references: [id])
+  action     String
+  entityType String
+  entityId   String?
+  metadata   Json?
+  createdAt  DateTime  @default(now())
+
+  @@index([createdAt])
+  @@index([actorId, createdAt])
+}

@@ -1,0 +1,29 @@
+services:
+  mongo:
+    image: mongo:7
+    command: ["--replSet", "rs0", "--bind_ip_all", "--port", "27017"]
+    ports: ["27017:27017"]
+    volumes: ["mongo-data:/data/db"]
+    healthcheck:
+      test: >
+        echo "try { rs.status() } catch (err) { rs.initiate({_id:'rs0',members:[{_id:0,host:'localhost:27017'}]}) }" |
+        mongosh --port 27017 --quiet
+      interval: 5s
+      timeout: 10s
+      retries: 20
+      start_period: 10s
+  app:
+    build: .
+    depends_on:
+      mongo: { condition: service_healthy }
+    ports: ["3000:3000"]
+    environment:
+      DATABASE_URL: mongodb://mongo:27017/hrflow?replicaSet=rs0&directConnection=true
+      AUTH_SECRET: ${AUTH_SECRET:?set AUTH_SECRET}
+      NEXT_PUBLIC_APP_URL: http://localhost:3000
+      STORAGE_DIR: /data/storage
+      APP_TIMEZONE: Africa/Lagos
+    volumes: ["uploads:/data/storage"]
+volumes:
+  mongo-data:
+  uploads:
